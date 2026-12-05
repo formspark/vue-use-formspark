@@ -1,12 +1,27 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useFormspark } from "./index";
 
-const mockFetchOnce = (json: unknown) => {
+const mockFetch = (json: unknown) => {
   const fetchMock = vi.fn().mockResolvedValue({
     json: () => Promise.resolve(json),
   });
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
+};
+
+const mockPendingFetch = () => {
+  let resolveFetch: ((value: Response) => void) | undefined;
+  const response = new Promise<Response>((resolve) => {
+    resolveFetch = resolve;
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => response),
+  );
+  return (body: string) => {
+    if (!resolveFetch) throw new Error("Expected a pending request");
+    resolveFetch(new Response(body));
+  };
 };
 
 describe("useFormspark", () => {
@@ -15,7 +30,7 @@ describe("useFormspark", () => {
   });
 
   it("posts the payload as JSON to the form endpoint and returns parsed JSON", async () => {
-    const fetchMock = mockFetchOnce({ success: true });
+    const fetchMock = mockFetch({ success: true });
     const [submit] = useFormspark({ formId: "abc" });
 
     const result = await submit({ message: "hi" });
@@ -35,7 +50,7 @@ describe("useFormspark", () => {
   });
 
   it("URL-encodes the form id so special characters do not malform the URL", async () => {
-    const fetchMock = mockFetchOnce({});
+    const fetchMock = mockFetch({});
     const [submit] = useFormspark({ formId: "weird/id?x=1" });
 
     await submit({});
@@ -46,14 +61,7 @@ describe("useFormspark", () => {
   });
 
   it("toggles submitting around an in-flight request", async () => {
-    let resolveFetch: ((value: Response) => void) | undefined;
-    const response = new Promise<Response>((resolve) => {
-      resolveFetch = resolve;
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() => response),
-    );
+    const respond = mockPendingFetch();
 
     const [submit, submitting] = useFormspark({ formId: "abc" });
     expect(submitting.value).toBe(false);
@@ -61,10 +69,25 @@ describe("useFormspark", () => {
     const inFlight = submit({});
     expect(submitting.value).toBe(true);
 
-    if (!resolveFetch) throw new Error("Expected a pending request");
-    resolveFetch(new Response("{}"));
+    respond("{}");
     await inFlight;
 
+    expect(submitting.value).toBe(false);
+  });
+
+  it("resolves with the error body of a rejected submission", async () => {
+    const error = { error: "Invalid reCAPTCHA" };
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(JSON.stringify(error), { status: 400 }),
+        ),
+    );
+    const [submit, submitting] = useFormspark({ formId: "abc" });
+
+    await expect(submit({})).resolves.toEqual(error);
     expect(submitting.value).toBe(false);
   });
 
@@ -90,14 +113,7 @@ describe("useFormspark", () => {
   });
 
   it("keeps another form idle while this form submits", async () => {
-    let resolveFetch: ((value: Response) => void) | undefined;
-    const response = new Promise<Response>((resolve) => {
-      resolveFetch = resolve;
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() => response),
-    );
+    const respond = mockPendingFetch();
     const [submit, submitting] = useFormspark({ formId: "a" });
     const [, otherSubmitting] = useFormspark({ formId: "b" });
     const pending = submit({ message: "hello" });
@@ -105,8 +121,7 @@ describe("useFormspark", () => {
     expect(submitting.value).toBe(true);
     expect(otherSubmitting.value).toBe(false);
 
-    if (!resolveFetch) throw new Error("Expected a pending request");
-    resolveFetch(new Response('{"ok":true}'));
+    respond('{"ok":true}');
     await expect(pending).resolves.toEqual({ ok: true });
     expect(submitting.value).toBe(false);
     expect(otherSubmitting.value).toBe(false);
